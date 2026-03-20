@@ -1,0 +1,661 @@
+plan_id: notification-microservice
+objective: >
+  Research the existing Laravel application codebase to understand its structure, existing services,
+  models, configurations, NATS setup, Firebase setup, Reverb setup, database migrations, and
+  dependencies — all relevant to building a Notification Microservice with NATS JetStream event-driven architecture.
+focus_area: full-codebase
+created_at: "2026-03-20"
+created_by: gem-researcher
+status: completed
+
+tldr: |
+  - Fresh Laravel 13 application ("pizza-generals") with PHP 8.3+, minimal customization — default scaffold with Users model only, no business logic yet.
+  - Three key packages installed but NOT yet integrated: basis-company/nats ^1.2 (JetStream-capable PHP NATS client), kreait/firebase-php ^8.2 (Firebase Admin SDK w/ FCM), laravel/reverb ^1.8 (WebSocket server).
+  - .env.example defines NATS_URL, NATS_STREAM=NOTIFICATIONS, NATS_CONSUMER_NAME, FIREBASE_CREDENTIALS, FIREBASE_PROJECT_ID, FIREBASE_FCM_ENABLED — but NO config files, service classes, or env values exist yet.
+  - app/Services/Notification/ directory exists but is EMPTY — this is the designated target for the notification microservice implementation.
+  - No Events, Listeners, Jobs, Notifications, DTOs, or artisan commands have been created; no broadcast events; Echo not installed on frontend.
+
+research_metadata:
+  methodology: >
+    Hybrid retrieval: semantic_search + grep_search across app/, config/, routes/, database/, vendor/
+    packages. Direct file reads of all source files, config files, migrations, .env/.env.example,
+    vendor README/composer.json/main classes for basis-company/nats and kreait/firebase-php.
+  scope: >
+    Full application codebase including app/, config/, routes/, database/, resources/, bootstrap/,
+    vendor/basis-company/nats (source + README), vendor/kreait/firebase-php (source structure + key classes),
+    .env and .env.example key analysis.
+  confidence: high
+  coverage: 95
+
+files_analyzed:
+  - file: composer.json
+    path: composer.json
+    purpose: Defines all PHP dependencies and project scripts
+    key_elements:
+      - element: basis-company/nats
+        type: dependency
+        location: composer.json:13
+        description: "NATS client ^1.2 — supports JetStream, pub/sub, request/reply, KV, microservices"
+      - element: kreait/firebase-php
+        type: dependency
+        location: composer.json:14
+        description: "Firebase Admin SDK ^8.2 — FCM messaging, auth, database, storage"
+      - element: laravel/reverb
+        type: dependency
+        location: composer.json:15
+        description: "Laravel Reverb ^1.8 — first-party WebSocket server"
+      - element: laravel/framework
+        type: dependency
+        location: composer.json:14
+        description: "Laravel ^13.0 — latest major version"
+    language: json
+    lines: 93
+
+  - file: AppServiceProvider.php
+    path: app/Providers/AppServiceProvider.php
+    purpose: Main service provider — currently empty, will need NATS/Firebase bindings
+    key_elements:
+      - element: register()
+        type: function
+        location: app/Providers/AppServiceProvider.php:13
+        description: "Empty — no service bindings registered yet"
+      - element: boot()
+        type: function
+        location: app/Providers/AppServiceProvider.php:20
+        description: "Empty — no bootstrapping logic yet"
+    language: php
+    lines: 24
+
+  - file: User.php
+    path: app/Models/User.php
+    purpose: Only model in the app — uses Notifiable trait (relevant for notification channels)
+    key_elements:
+      - element: User
+        type: class
+        location: app/Models/User.php:16
+        description: "Authenticatable model with HasFactory, Notifiable traits; fillable name/email/password"
+      - element: Notifiable
+        type: pattern
+        location: app/Models/User.php:19
+        description: "Laravel Notifiable trait — enables notification routing (mail, database, broadcast, etc.)"
+    language: php
+    lines: 33
+
+  - file: Controller.php
+    path: app/Http/Controllers/Controller.php
+    purpose: Abstract base controller — empty
+    key_elements:
+      - element: Controller
+        type: class
+        location: app/Http/Controllers/Controller.php:5
+        description: "Empty abstract controller base class"
+    language: php
+    lines: 8
+
+  - file: broadcasting.php
+    path: config/broadcasting.php
+    purpose: Broadcasting configuration — Reverb connection defined but broadcast driver defaults to 'null'
+    key_elements:
+      - element: BROADCAST_CONNECTION
+        type: variable
+        location: config/broadcasting.php:19
+        description: "Defaults to 'null' — broadcasting disabled by default, needs to be set to 'reverb'"
+      - element: reverb connection
+        type: pattern
+        location: config/broadcasting.php:36-51
+        description: "Full Reverb connection config with key/secret/app_id/host/port/scheme from env"
+    language: php
+    lines: 80
+
+  - file: reverb.php
+    path: config/reverb.php
+    purpose: Reverb WebSocket server configuration
+    key_elements:
+      - element: server config
+        type: pattern
+        location: config/reverb.php:35-63
+        description: "Server binds 0.0.0.0:8080, supports TLS, Redis scaling, Pulse/Telescope intervals"
+      - element: apps config
+        type: pattern
+        location: config/reverb.php:76-97
+        description: "Single app config with key/secret/app_id, allowed_origins=['*'], client events from members"
+    language: php
+    lines: 97
+
+  - file: channels.php
+    path: routes/channels.php
+    purpose: Broadcast channel authorization
+    key_elements:
+      - element: User private channel
+        type: pattern
+        location: routes/channels.php:5-7
+        description: "Default private user channel: App.Models.User.{id} — authorizes by matching user ID"
+    language: php
+    lines: 7
+
+  - file: database.php
+    path: config/database.php
+    purpose: Database configuration — defaults to SQLite
+    key_elements:
+      - element: DB_CONNECTION
+        type: variable
+        location: config/database.php:20
+        description: "Default 'sqlite', .env sets an actual DB connection (key present)"
+      - element: Redis config
+        type: pattern
+        location: config/database.php:148-170
+        description: "Redis configured with phpredis client, default/cache connections"
+    language: php
+    lines: 170+
+
+  - file: auth.php
+    path: config/auth.php
+    purpose: Authentication config — session-based only, no API/Sanctum guard
+    key_elements:
+      - element: web guard
+        type: pattern
+        location: config/auth.php:41-44
+        description: "Only 'web' session guard — no API token guard configured (no Sanctum)"
+    language: php
+    lines: 115
+
+  - file: web.php
+    path: routes/web.php
+    purpose: Web routes — single welcome route only
+    key_elements:
+      - element: welcome route
+        type: pattern
+        location: routes/web.php:5-7
+        description: "GET / returns welcome view — no other routes defined"
+    language: php
+    lines: 7
+
+  - file: create_users_table.php
+    path: database/migrations/0001_01_01_000000_create_users_table.php
+    purpose: Creates users, password_reset_tokens, and sessions tables
+    key_elements:
+      - element: users table
+        type: pattern
+        location: database/migrations/0001_01_01_000000_create_users_table.php:14-23
+        description: "id, name, email (unique), email_verified_at, password, remember_token, timestamps"
+      - element: sessions table
+        type: pattern
+        location: database/migrations/0001_01_01_000000_create_users_table.php:31-38
+        description: "Session storage table with user_id FK, ip_address, user_agent, payload"
+    language: php
+    lines: 49
+
+  - file: create_cache_table.php
+    path: database/migrations/0001_01_01_000001_create_cache_table.php
+    purpose: Creates cache and cache_locks tables
+    key_elements:
+      - element: cache table
+        type: pattern
+        location: database/migrations/0001_01_01_000001_create_cache_table.php:14-18
+        description: "key (primary), value (mediumText), expiration (indexed)"
+    language: php
+    lines: 35
+
+  - file: create_jobs_table.php
+    path: database/migrations/0001_01_01_000002_create_jobs_table.php
+    purpose: Creates jobs, job_batches, and failed_jobs tables — queue infrastructure ready
+    key_elements:
+      - element: jobs table
+        type: pattern
+        location: database/migrations/0001_01_01_000002_create_jobs_table.php:14-22
+        description: "Standard Laravel jobs table for database queue driver"
+      - element: failed_jobs table
+        type: pattern
+        location: database/migrations/0001_01_01_000002_create_jobs_table.php:39-46
+        description: "Failed jobs tracking with uuid, connection, queue, payload, exception"
+    language: php
+    lines: 56
+
+  - file: app.php (bootstrap)
+    path: bootstrap/app.php
+    purpose: Application bootstrap — no API routing registered
+    key_elements:
+      - element: withRouting
+        type: pattern
+        location: bootstrap/app.php:8-13
+        description: "Routes: web, commands, channels, health:/up — NO api routes file registered"
+    language: php
+    lines: 19
+
+  - file: package.json
+    path: package.json
+    purpose: Frontend dependencies
+    key_elements:
+      - element: devDependencies
+        type: pattern
+        location: package.json:9-15
+        description: "tailwindcss v4, vite v8, axios, laravel-vite-plugin — NO laravel-echo, NO pusher-js"
+    language: json
+    lines: 16
+
+  - file: bootstrap.js
+    path: resources/js/bootstrap.js
+    purpose: Frontend bootstrap — only axios configured, no Echo/WebSocket setup
+    key_elements:
+      - element: axios setup
+        type: pattern
+        location: resources/js/bootstrap.js:1-4
+        description: "Sets axios with X-Requested-With header — no Echo import, no WebSocket connection"
+    language: javascript
+    lines: 4
+
+  - file: .env.example
+    path: .env.example
+    purpose: Environment variable templates — contains NATS and Firebase keys (not in .env yet)
+    key_elements:
+      - element: NATS_URL
+        type: variable
+        location: .env.example
+        description: "nats://localhost:4222 — NATS server connection URL"
+      - element: NATS_STREAM
+        type: variable
+        location: .env.example
+        description: "NOTIFICATIONS — JetStream stream name for notification events"
+      - element: NATS_CONSUMER_NAME
+        type: variable
+        location: .env.example
+        description: "pizza-generals-consumer — durable consumer name"
+      - element: FIREBASE_CREDENTIALS
+        type: variable
+        location: .env.example
+        description: "Path to Firebase service account JSON credentials"
+      - element: FIREBASE_PROJECT_ID
+        type: variable
+        location: .env.example
+        description: "Firebase project ID for FCM"
+      - element: FIREBASE_FCM_ENABLED
+        type: variable
+        location: .env.example
+        description: "true — feature flag for enabling/disabling FCM push notifications"
+    language: dotenv
+    lines: 6
+
+  - file: GEMINI.md
+    path: GEMINI.md
+    purpose: Laravel Boost guidelines — project conventions, tooling, testing rules
+    key_elements:
+      - element: Laravel 13 + PHP 8.4
+        type: pattern
+        location: GEMINI.md
+        description: "Foundation context: Laravel v13, PHPUnit v12, Reverb v1, Boost v2"
+      - element: coding conventions
+        type: pattern
+        location: GEMINI.md
+        description: "Constructor promotion, explicit return types, PHPDoc blocks, artisan make: commands, Form Requests"
+    language: markdown
+    lines: 200+
+
+  - file: vendor/basis-company/nats README + src
+    path: vendor/basis-company/nats/
+    purpose: NATS PHP client library — full JetStream support
+    key_elements:
+      - element: Basis\Nats\Client
+        type: class
+        location: vendor/basis-company/nats/src/Client.php
+        description: "Main NATS client — pub/sub, request/reply, JetStream API access, service definitions"
+      - element: Basis\Nats\Configuration
+        type: class
+        location: vendor/basis-company/nats/src/Configuration.php
+        description: "Connection config — host, port, user, pass, token, TLS, JWT, NKeys, reconnect, timeout"
+      - element: Basis\Nats\Api
+        type: class
+        location: vendor/basis-company/nats/src/Api.php
+        description: "JetStream API — getStream(), getStreamNames(), getStreamList(), getBucket()"
+      - element: Basis\Nats\Stream\Stream
+        type: class
+        location: vendor/basis-company/nats/src/Stream/Stream.php
+        description: "JetStream stream — create/delete/purge/put/publish, getConsumer(), createEphemeralConsumer()"
+      - element: Basis\Nats\Stream\Configuration
+        type: class
+        location: vendor/basis-company/nats/src/Stream/Configuration.php
+        description: "Stream config — subjects, retention policy, storage backend, replicas, max age/bytes"
+      - element: Basis\Nats\Consumer\Consumer
+        type: class
+        location: vendor/basis-company/nats/src/Consumer/Consumer.php
+        description: "JetStream consumer — create/delete, handle() with callback, getQueue(), setBatching/setIterations"
+      - element: Basis\Nats\Consumer\Configuration
+        type: class
+        location: vendor/basis-company/nats/src/Consumer/Configuration.php
+        description: "Consumer config — ack policy, deliver policy, replay policy, subject filter, durable/ephemeral"
+      - element: Basis\Nats\Message\Payload
+        type: class
+        location: vendor/basis-company/nats/src/Message/Payload.php
+        description: "Message payload — body string + headers array, JSON parse support"
+      - element: Basis\Nats\Queue
+        type: class
+        location: vendor/basis-company/nats/src/Queue.php
+        description: "Subscription queue — fetch/fetchAll with timeout, launcher for pull-based consumers"
+    language: php
+    lines: N/A
+
+  - file: vendor/kreait/firebase-php src
+    path: vendor/kreait/firebase-php/
+    purpose: Firebase Admin SDK — FCM messaging, auth, database, storage
+    key_elements:
+      - element: Kreait\Firebase\Factory
+        type: class
+        location: vendor/kreait/firebase-php/src/Factory.php
+        description: "Factory to create Firebase service instances — withServiceAccount(), createMessaging()"
+      - element: Kreait\Firebase\Messaging
+        type: class
+        location: vendor/kreait/firebase-php/src/Messaging.php
+        description: "FCM client — send(), sendMulticast(), sendAll() methods"
+      - element: Kreait\Firebase\Contract\Messaging
+        type: class
+        location: vendor/kreait/firebase-php/src/Contract/Messaging.php
+        description: "Messaging interface — send, sendMulticast, sendAll, validate, subscribeToTopic, etc."
+      - element: Kreait\Firebase\Messaging\CloudMessage
+        type: class
+        location: vendor/kreait/firebase-php/src/Messaging/CloudMessage.php
+        description: "FCM message builder — withTarget(), withNotification(), withData(), android/apns/webpush configs"
+      - element: Kreait\Firebase\Messaging\Notification
+        type: class
+        location: vendor/kreait/firebase-php/src/Messaging/Notification.php
+        description: "Notification payload — create(title, body, imageUrl), withTitle/withBody/withImageUrl"
+    language: php
+    lines: N/A
+
+patterns_found:
+  - category: architecture
+    pattern: "Empty scaffold — greenfield project"
+    description: >
+      The application is a fresh Laravel 13 scaffold with zero business logic.
+      No controllers beyond base, no models beyond User, no services implemented,
+      no events/listeners/jobs/notifications created. The app/Services/Notification/
+      directory exists but is empty — clearly created as placeholder for the microservice.
+    examples:
+      - file: app/Services/Notification/
+        location: directory
+        snippet: "(empty directory)"
+      - file: app/DTOs/
+        location: directory
+        snippet: "(empty directory)"
+    prevalence: common
+
+  - category: structure
+    pattern: "Service-oriented directory structure planned"
+    description: >
+      The app/ directory includes Services/ and DTOs/ directories, indicating the project
+      intends to follow a service-layer architecture (not just controllers). The Notification
+      subdirectory under Services confirms this is the target for the microservice.
+    examples:
+      - file: app/Services/Notification/
+        location: app/Services/
+        snippet: "Notification/"
+    prevalence: common
+
+  - category: naming
+    pattern: "Laravel 13 attribute-based configuration"
+    description: >
+      User model uses PHP 8 attributes (#[Fillable], #[Hidden]) instead of $fillable/$hidden
+      properties — this is the Laravel 13 convention.
+    examples:
+      - file: User.php
+        location: app/Models/User.php:13-14
+        snippet: "#[Fillable(['name', 'email', 'password'])]\n#[Hidden(['password', 'remember_token'])]"
+    prevalence: common
+
+  - category: conventions
+    pattern: "Constructor property promotion required"
+    description: >
+      GEMINI.md mandates PHP 8 constructor property promotion. The vendor NATS and Firebase
+      packages both use this pattern extensively.
+    examples:
+      - file: GEMINI.md
+        location: GEMINI.md
+        snippet: "public function __construct(public GitHub $github) { }"
+    prevalence: common
+
+  - category: structure
+    pattern: "No API routes file"
+    description: >
+      bootstrap/app.php only registers web, commands, channels routes. No routes/api.php
+      exists and no API routing is registered. Will need to create and register API routes
+      if the notification service exposes HTTP endpoints.
+    examples:
+      - file: bootstrap/app.php
+        location: bootstrap/app.php:8-13
+        snippet: "withRouting(web: ..., commands: ..., channels: ..., health: '/up')"
+    prevalence: common
+
+  - category: testing
+    pattern: "PHPUnit required, no Pest"
+    description: >
+      GEMINI.md mandates PHPUnit for all tests. Must use php artisan make:test --phpunit.
+      Feature tests should be primary; run pint --dirty after changes.
+    examples:
+      - file: GEMINI.md
+        location: GEMINI.md
+        snippet: "This application uses PHPUnit for testing. All tests must be written as PHPUnit classes."
+    prevalence: common
+
+related_architecture:
+  components_relevant_to_domain:
+    - component: "Laravel Queue System"
+      responsibility: "Background job processing — jobs/failed_jobs tables exist"
+      location: config/queue.php + database/migrations/0001_01_01_000002_create_jobs_table.php
+      relationship_to_domain: "Notification processing may use queued jobs for async delivery"
+
+    - component: "Laravel Broadcasting (Reverb)"
+      responsibility: "WebSocket real-time event broadcasting"
+      location: config/broadcasting.php + config/reverb.php
+      relationship_to_domain: "Real-time notification delivery to frontend via WebSockets"
+
+    - component: "User model with Notifiable"
+      responsibility: "User entity with notification routing capabilities"
+      location: app/Models/User.php
+      relationship_to_domain: "Notification targets — users receive notifications via various channels"
+
+    - component: "Laravel Notification System"
+      responsibility: "Built-in multi-channel notification dispatch (mail, database, broadcast, etc.)"
+      location: "Illuminate\\Notifications\\Notifiable trait on User model"
+      relationship_to_domain: "Can define custom notification channels (NATS, FCM) or use built-in broadcast channel"
+
+  interfaces_used_by_domain:
+    - interface: "Basis\\Nats\\Client"
+      location: vendor/basis-company/nats/src/Client.php
+      usage_pattern: >
+        Create Configuration with host/port/auth, instantiate Client, use getApi()->getStream()
+        for JetStream stream management, stream->put() for publishing, consumer->handle() for consuming.
+    - interface: "Kreait\\Firebase\\Contract\\Messaging"
+      location: vendor/kreait/firebase-php/src/Contract/Messaging.php
+      usage_pattern: >
+        Create via Factory::withServiceAccount()->createMessaging(), then use send(CloudMessage) or
+        sendMulticast(CloudMessage, tokens). Notification::create(title, body) for payloads.
+    - interface: "Laravel Broadcasting"
+      location: Illuminate/Broadcasting
+      usage_pattern: >
+        Create event classes implementing ShouldBroadcast, define broadcastOn() channel, dispatch via event().
+        Frontend listens via Laravel Echo (not yet installed).
+
+  data_flow_involving_domain: |
+    1. External service publishes event to NATS JetStream stream "NOTIFICATIONS" on specific subjects
+    2. Laravel artisan command (long-running consumer) pulls messages from NATS consumer
+    3. Consumer deserializes message payload, determines notification type and targets
+    4. Notification dispatched via multiple channels:
+       a. Firebase FCM push notification (via kreait/firebase-php) to mobile/web devices
+       b. Laravel Reverb WebSocket broadcast (via ShouldBroadcast event) to connected frontend
+       c. Database persistence (notification log table)
+    5. Frontend receives real-time update via Echo/Reverb
+
+  key_relationships_to_domain:
+    - from: "NATS JetStream"
+      to: "NotificationConsumer (artisan command)"
+      relationship: "pulls messages via Consumer->handle()"
+    - from: "NotificationConsumer"
+      to: "Firebase Messaging"
+      relationship: "calls send/sendMulticast for push notifications"
+    - from: "NotificationConsumer"
+      to: "Laravel Broadcasting"
+      relationship: "dispatches ShouldBroadcast events for real-time WebSocket delivery"
+    - from: "Laravel Reverb"
+      to: "Frontend (Echo)"
+      relationship: "WebSocket channel for real-time notifications"
+
+related_technology_stack:
+  languages_used_in_domain:
+    - PHP 8.3+
+    - JavaScript (Vite + Tailwind frontend)
+
+  frameworks_used_in_domain:
+    - name: "Laravel 13"
+      usage_in_domain: "Application framework — queue, broadcasting, notifications, artisan commands"
+    - name: "Laravel Reverb 1.8"
+      usage_in_domain: "WebSocket server for real-time notification delivery"
+
+  libraries_used_in_domain:
+    - name: "basis-company/nats ^1.2"
+      purpose_in_domain: "NATS JetStream client — event consumption, pub/sub, stream/consumer management"
+    - name: "kreait/firebase-php ^8.2"
+      purpose_in_domain: "Firebase Admin SDK — FCM push notification delivery"
+    - name: "guzzlehttp/guzzle (transitive)"
+      purpose_in_domain: "HTTP client for Firebase API calls"
+
+  external_apis_used_in_domain:
+    - name: "NATS Server (JetStream)"
+      integration_point: "TCP connection via basis-company/nats client to nats://localhost:4222"
+    - name: "Firebase Cloud Messaging (FCM)"
+      integration_point: "HTTPS API via kreait/firebase-php using service account credentials"
+
+related_conventions:
+  naming_patterns_in_domain: >
+    PHP 8 constructor promotion, explicit return types, PHPDoc blocks with array shapes,
+    TitleCase enum keys, descriptive method/variable names. Use php artisan make: commands.
+  structure_of_domain: >
+    Service-layer architecture under app/Services/Notification/. DTOs under app/DTOs/.
+    Form Requests for validation. Feature tests primary, unit tests secondary.
+  error_handling_in_domain: >
+    No error handling patterns established yet. GEMINI.md doesn't specify error handling
+    beyond Laravel defaults.
+  testing_in_domain: >
+    PHPUnit only (no Pest). Feature tests preferred. Use factories for model creation.
+    Run pint --dirty --format agent after PHP changes. Run individual test after update.
+  documentation_in_domain: >
+    Only create documentation files if explicitly requested. GEMINI.md serves as primary
+    coding convention reference.
+
+related_dependencies:
+  internal:
+    - component: "User model"
+      relationship_to_domain: "Notification target — users receive notifications"
+      direction: outbound
+    - component: "Laravel Queue (database driver)"
+      relationship_to_domain: "Async job processing for notification dispatch"
+      direction: outbound
+    - component: "Laravel Broadcasting"
+      relationship_to_domain: "Real-time WebSocket event dispatch"
+      direction: outbound
+
+  external:
+    - name: "basis-company/nats"
+      purpose_for_domain: "NATS JetStream connectivity — message consumption and publishing"
+    - name: "kreait/firebase-php"
+      purpose_for_domain: "Firebase Cloud Messaging (FCM) for push notifications"
+    - name: "laravel/reverb"
+      purpose_for_domain: "WebSocket server for real-time browser notifications"
+
+domain_security_considerations:
+  sensitive_areas:
+    - area: "Firebase service account credentials"
+      location: ".env FIREBASE_CREDENTIALS (file path to JSON key)"
+      concern: "Must never be committed to VCS; credentials file should be in .gitignore"
+    - area: "NATS authentication"
+      location: "NATS_URL in .env"
+      concern: "Production NATS should use TLS + auth (user/pass, JWT, or NKeys)"
+    - area: "Broadcast channel authorization"
+      location: "routes/channels.php"
+      concern: "Private channels must verify user ownership; presence channels need careful auth"
+    - area: "FCM device tokens"
+      location: "Future database table"
+      concern: "Device tokens are user-specific PII; must be stored securely and pruned on logout"
+
+  authentication_patterns_in_domain: >
+    Currently session-based web auth only (no Sanctum/API tokens).
+    Broadcasting channel auth uses User ID matching.
+    Firebase uses service account (server-to-server).
+    NATS auth not configured (using default localhost connection).
+
+  authorization_patterns_in_domain: >
+    Broadcast channel: App.Models.User.{id} checks user->id === id.
+    No API authorization middleware configured.
+
+  data_validation_in_domain: >
+    No validation patterns established yet. GEMINI.md requires Form Request classes.
+
+testing_patterns:
+  framework: "PHPUnit v12"
+  coverage_areas:
+    - "Feature tests (primary)"
+    - "Unit tests (secondary)"
+  test_organization: "tests/Feature/ and tests/Unit/ directories"
+  mock_patterns:
+    - "Use model factories (UserFactory exists)"
+    - "Mockery ^1.6 available as dev dependency"
+
+open_questions:
+  - question: "What database driver will be used in production — SQLite, MySQL, PostgreSQL?"
+    context: "config/database.php defaults to sqlite; .env has DB_HOST/PORT keys suggesting a real DB server, but the actual driver isn't confirmed"
+
+  - question: "Will the notification microservice be a separate deployable service or an in-process module within the main Laravel app?"
+    context: "app/Services/Notification/ directory exists within the main app, suggesting in-process, but 'microservice' naming may imply separate deployment"
+
+  - question: "How will FCM device tokens be stored and managed — new model/table, or existing user column?"
+    context: "No device token storage exists yet; need a migration for device_tokens or fcm_tokens table"
+
+  - question: "Does the NATS stream (NOTIFICATIONS) already exist on the NATS server, or should the app create it?"
+    context: ".env.example defines NATS_STREAM=NOTIFICATIONS but no code creates/manages it"
+
+  - question: "Will there be an API for clients to register device tokens, or is this handled externally?"
+    context: "No routes/api.php exists; no API auth (Sanctum) is configured"
+
+  - question: "What notification types/subjects will flow through NATS (e.g., order.placed, order.delivered, promo.new)?"
+    context: "The NATS stream subjects need to be defined for proper stream configuration"
+
+  - question: "Is laravel-echo needed on the frontend, or will a different WebSocket client be used?"
+    context: "package.json has no laravel-echo or pusher-js; bootstrap.js has no Echo setup"
+
+gaps:
+  - area: "No config/nats.php configuration file"
+    description: "NATS connection configuration is not formalized in a Laravel config file"
+    impact: "Need to create config/nats.php to read NATS_URL, NATS_STREAM, NATS_CONSUMER_NAME from env"
+
+  - area: "No config/firebase.php configuration file"
+    description: "Firebase credentials and project config are not formalized in a config file"
+    impact: "Need to create config/firebase.php to read FIREBASE_CREDENTIALS, FIREBASE_PROJECT_ID, FIREBASE_FCM_ENABLED from env"
+
+  - area: "No routes/api.php or API authentication"
+    description: "No API routes registered in bootstrap/app.php; no Sanctum or API guard"
+    impact: "If device token registration or notification preferences are needed via API, must set up API routing and auth"
+
+  - area: "No Laravel Echo on frontend"
+    description: "package.json missing laravel-echo and pusher-js; bootstrap.js has no Echo setup"
+    impact: "Frontend cannot receive real-time WebSocket notifications until Echo is installed and configured"
+
+  - area: "BROADCAST_CONNECTION defaults to 'null'"
+    description: ".env has BROADCAST_CONNECTION but may be set to null; needs to be 'reverb'"
+    impact: "Broadcasting events won't work until connection is set to reverb in .env"
+
+  - area: "No NATS/Firebase env vars in .env (only in .env.example)"
+    description: "NATS_URL, FIREBASE_CREDENTIALS etc. defined in .env.example but not present in actual .env"
+    impact: "Developer must copy these to .env and fill in values before the service can function"
+
+  - area: "No notification persistence table"
+    description: "No migration for storing notifications in the database"
+    impact: "Need a notifications migration (Laravel's default or custom) for notification history/read status"
+
+  - area: "No device tokens table"
+    description: "No model or migration for FCM device tokens"
+    impact: "Cannot target push notifications to specific devices without a device token storage mechanism"
+
+  - area: "No artisan commands for NATS consumer"
+    description: "No custom artisan command exists to run the NATS JetStream consumer"
+    impact: "Need a long-running artisan command (e.g., nats:consume) to process notification events"
+
+  - area: "Empty app/DTOs/ directory"
+    description: "DTO directory created but no DTOs defined"
+    impact: "Notification event payloads should be typed via DTOs for type safety and validation"

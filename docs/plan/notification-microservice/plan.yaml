@@ -1,0 +1,1370 @@
+plan_id: notification-microservice
+objective: >
+  Build a Notification Microservice in the existing Laravel 13 application using NATS JetStream
+  for event-driven architecture. The service handles web notifications (Laravel Reverb WebSockets),
+  mobile push notifications (Firebase FCM), email notifications (Laravel Mailable), and change logs
+  (database audit trail), plus a RESTful API for clients to interact with notifications, emails,
+  and change logs.
+created_at: "2026-03-20"
+created_by: gem-planner
+status: pending_approval
+research_confidence: high
+
+tldr: |
+  24-task DAG across 6 waves building a full notification microservice on a fresh Laravel 13 scaffold.
+  Wave 1 lays config files (NATS, Firebase), migrations, DTOs, and the NATS client factory.
+  Wave 2 adds Eloquent models, handler contracts, and the event router.
+  Wave 3 implements all handlers (notification/email/changelog) plus Firebase wrapper, broadcast events, and Mailables.
+  Wave 4 wires the NATS consumer, artisan command, and service provider bindings.
+  Wave 5 builds the REST API layer (routes, controllers, resources).
+  Wave 6 is a code review pass across all waves.
+  All code targets PHP 8.3+ with constructor promotion, typed properties, enums, and match expressions.
+
+open_questions:
+  - "Production database driver (SQLite vs MySQL/PostgreSQL) — plan assumes a relational DB, migrations are driver-agnostic."
+  - "Whether the NATS stream should be auto-created by the consumer or pre-provisioned — plan includes stream-ensure logic in the consumer."
+  - "FCM device token registration flow — plan creates a device_tokens table and a registration endpoint; exact mobile client flow TBD."
+  - "Frontend Echo setup — plan does NOT include frontend JS changes (laravel-echo install). That can be a follow-up plan."
+
+pre_mortem:
+  overall_risk_level: medium
+  critical_failure_modes:
+    - scenario: "NATS connection fails at runtime (server down, misconfigured env)"
+      likelihood: medium
+      impact: high
+      mitigation: "NatsClientFactory includes health-check method; consumer command retries with exponential backoff; config validates required env vars."
+    - scenario: "Firebase credentials missing or invalid in production"
+      likelihood: medium
+      impact: medium
+      mitigation: "FirebaseMessagingService guards sends behind FIREBASE_FCM_ENABLED flag; graceful degradation — logs error, does not crash consumer."
+    - scenario: "Consumer dies mid-batch, messages re-delivered causing duplicates"
+      likelihood: medium
+      impact: medium
+      mitigation: "NotificationEvent model stores event_id (NATS msg ID) with unique constraint; handler checks idempotency before processing."
+    - scenario: "Broadcasting config left as 'null', Reverb events never reach frontend"
+      likelihood: low
+      impact: high
+      mitigation: "Service provider boot() asserts BROADCAST_CONNECTION is not null in non-testing environments; .env.example documents required value."
+    - scenario: "Migration conflicts with existing tables on shared database"
+      likelihood: low
+      impact: medium
+      mitigation: "All new tables use explicit prefixed names (notifications, change_logs, notification_events, device_tokens); no modifications to existing tables."
+  assumptions:
+    - "The application runs PHP 8.3+ in all environments."
+    - "A NATS server with JetStream enabled is available at the URL in NATS_URL."
+    - "Firebase service account JSON file is provisioned and accessible at the path in FIREBASE_CREDENTIALS."
+    - "Laravel Reverb server will be started separately (php artisan reverb:start)."
+    - "API authentication (Sanctum) is intentionally deferred — endpoints are unguarded for now."
+    - "Frontend Echo integration is out of scope for this plan."
+
+implementation_specification:
+  code_structure: |
+    Service-layer architecture under app/Services/ with three handler domains (Notifications, Emails, ChangeLogs),
+    a shared EventConsume pipeline (NatsClientFactory → EventRouter → handlers), DTOs for type-safe payloads,
+    Eloquent models for persistence, and a thin API controller layer.
+  affected_areas:
+    - app/Services/EventConsume/ — NATS client factory, event router, consumer
+    - app/Services/Notifications/ — NotificationHandler, FirebaseMessagingService
+    - app/Services/Emails/ — EmailHandler
+    - app/Services/ChangeLogs/ — ChangeLogHandler
+    - app/DTOs/ — Event payload DTOs and enums
+    - app/Models/ — Notification, ChangeLog, NotificationEvent, DeviceToken
+    - app/Http/Controllers/Api/ — NotificationController, ChangeLogController, EmailController
+    - app/Http/Resources/ — API resource transformers
+    - app/Events/ — Broadcast events for Reverb
+    - app/Mail/ — Mailable classes
+    - app/Console/Commands/ — consume:notifications artisan command
+    - config/ — nats.php, firebase.php
+    - database/migrations/ — 4 new migrations
+    - routes/api.php — New API routes file
+    - bootstrap/app.php — Register API routes
+    - app/Providers/AppServiceProvider.php — Service bindings
+  component_details:
+    - component: NatsClientFactory
+      responsibility: "Create and manage NATS Client instances with JetStream support; ensure stream and consumer exist."
+      interfaces:
+        - "make(): Client — creates a configured NATS client"
+        - "ensureStream(Client $client): Stream — creates stream if missing"
+        - "ensureConsumer(Stream $stream): Consumer — creates durable consumer if missing"
+    - component: EventRouter
+      responsibility: "Route deserialized NATS messages to the correct handler based on subject prefix."
+      interfaces:
+        - "route(string $subject, EventPayloadDTO $payload): void — dispatches to handler"
+        - "registerHandler(string $prefix, HandlerInterface $handler): void"
+    - component: HandlerInterface
+      responsibility: "Contract for all event handlers (notification, email, changelog)."
+      interfaces:
+        - "handle(EventPayloadDTO $payload): void"
+        - "supports(string $subject): bool"
+    - component: NotificationHandler
+      responsibility: "Dispatch web (Reverb broadcast) and mobile (FCM push) notifications."
+      interfaces:
+        - "handle(EventPayloadDTO $payload): void"
+    - component: EmailHandler
+      responsibility: "Send emails via Laravel Mailable."
+      interfaces:
+        - "handle(EventPayloadDTO $payload): void"
+    - component: ChangeLogHandler
+      responsibility: "Persist change log entries to the database."
+      interfaces:
+        - "handle(EventPayloadDTO $payload): void"
+    - component: FirebaseMessagingService
+      responsibility: "Wrap kreait/firebase-php Messaging for FCM push delivery."
+      interfaces:
+        - "sendToToken(string $token, string $title, string $body, array $data = []): void"
+        - "sendToTokens(array $tokens, string $title, string $body, array $data = []): void"
+    - component: NotificationsConsumer
+      responsibility: "Long-running pull loop: fetch batches from NATS, deserialize, route through EventRouter."
+      interfaces:
+        - "consume(int $batchSize = 10): void — blocking pull loop"
+        - "shutdown(): void — graceful stop"
+    - component: API Controllers
+      responsibility: "REST endpoints for listing/reading/marking notifications, querying change logs, and triggering emails."
+      interfaces:
+        - "NotificationController: index, show, markAsRead, markAllAsRead"
+        - "ChangeLogController: index, show"
+        - "EmailController: send (publish email event to NATS)"
+  dependencies:
+    - component: NotificationsConsumer
+      relationship: "Calls NatsClientFactory.make(), then EventRouter.route() for each message"
+    - component: EventRouter
+      relationship: "Delegates to NotificationHandler, EmailHandler, or ChangeLogHandler based on subject"
+    - component: NotificationHandler
+      relationship: "Uses FirebaseMessagingService for push; dispatches ShouldBroadcast event for Reverb; persists to Notification model"
+    - component: EmailHandler
+      relationship: "Uses Laravel Mail facade with Mailable classes"
+    - component: ChangeLogHandler
+      relationship: "Persists to ChangeLog model"
+    - component: API Controllers
+      relationship: "Query Notification and ChangeLog models; EmailController publishes to NATS via NatsClientFactory"
+  integration_points:
+    - "bootstrap/app.php — register routes/api.php"
+    - "AppServiceProvider — bind NatsClientFactory, FirebaseMessagingService, EventRouter as singletons"
+    - ".env — NATS_URL, NATS_STREAM, NATS_CONSUMER_NAME, FIREBASE_CREDENTIALS, FIREBASE_PROJECT_ID, FIREBASE_FCM_ENABLED, BROADCAST_CONNECTION=reverb"
+
+contracts:
+  - from_task: TASK-001
+    to_task: TASK-005
+    interface: "config/nats.php provides 'nats.url', 'nats.stream', 'nats.consumer_name' config keys"
+    format: "Laravel config array"
+  - from_task: TASK-002
+    to_task: TASK-009
+    interface: "config/firebase.php provides 'firebase.credentials', 'firebase.project_id', 'firebase.fcm_enabled' config keys"
+    format: "Laravel config array"
+  - from_task: TASK-003
+    to_task: TASK-006
+    interface: "Migration creates notifications, change_logs, notification_events, device_tokens tables with defined schemas"
+    format: "Database tables"
+  - from_task: TASK-004
+    to_task: TASK-007
+    interface: "DTOs (NotificationPayloadDTO, EmailPayloadDTO, ChangeLogPayloadDTO, EventPayloadDTO) with fromArray() factories"
+    format: "PHP readonly classes"
+  - from_task: TASK-005
+    to_task: TASK-015
+    interface: "NatsClientFactory::make() returns configured Basis\\Nats\\Client; ensureStream/ensureConsumer manage JetStream resources"
+    format: "PHP service class"
+  - from_task: TASK-006
+    to_task: TASK-012
+    interface: "Notification, NotificationEvent, DeviceToken Eloquent models with relationships and query scopes"
+    format: "Eloquent models"
+  - from_task: TASK-006
+    to_task: TASK-014
+    interface: "ChangeLog Eloquent model with create() and query scopes"
+    format: "Eloquent model"
+  - from_task: TASK-008
+    to_task: TASK-012
+    interface: "HandlerInterface contract with handle() and supports() methods"
+    format: "PHP interface"
+  - from_task: TASK-008
+    to_task: TASK-013
+    interface: "HandlerInterface contract"
+    format: "PHP interface"
+  - from_task: TASK-008
+    to_task: TASK-014
+    interface: "HandlerInterface contract"
+    format: "PHP interface"
+  - from_task: TASK-009
+    to_task: TASK-012
+    interface: "FirebaseMessagingService::sendToToken() and sendToTokens() methods"
+    format: "PHP service class"
+  - from_task: TASK-010
+    to_task: TASK-012
+    interface: "NewNotificationEvent broadcast event class implementing ShouldBroadcast"
+    format: "Laravel event class"
+  - from_task: TASK-011
+    to_task: TASK-013
+    interface: "GenericMailable class accepting subject, body, recipient"
+    format: "Laravel Mailable class"
+  - from_task: TASK-007
+    to_task: TASK-015
+    interface: "EventRouter::route() dispatches to registered handlers"
+    format: "PHP service class"
+  - from_task: TASK-015
+    to_task: TASK-016
+    interface: "NotificationsConsumer::consume() blocking method called by artisan command"
+    format: "PHP service class"
+  - from_task: TASK-006
+    to_task: TASK-019
+    interface: "Notification model with scopes for user filtering, read/unread status"
+    format: "Eloquent model"
+  - from_task: TASK-006
+    to_task: TASK-020
+    interface: "ChangeLog model with scopes for entity filtering"
+    format: "Eloquent model"
+
+tasks:
+  # ============================================================
+  # WAVE 1: Configuration & Infrastructure (no dependencies)
+  # ============================================================
+  - id: TASK-001
+    title: "Create NATS configuration file"
+    description: |
+      Create config/nats.php that reads NATS_URL, NATS_STREAM, NATS_CONSUMER_NAME,
+      and optional auth params from .env. Provide sensible defaults matching .env.example.
+      Keys: nats.url, nats.stream, nats.consumer_name, nats.timeout, nats.reconnect.
+    wave: 1
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies: []
+    context_files:
+      - config/broadcasting.php: "Reference for Laravel config file conventions"
+      - .env.example: "Contains NATS env var names and defaults"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 30
+    focus_area: config/nats.php
+    verification:
+      - "config/nats.php exists and returns an array"
+      - "config('nats.url') returns env('NATS_URL', 'nats://localhost:4222')"
+      - "config('nats.stream') returns env('NATS_STREAM', 'NOTIFICATIONS')"
+    acceptance_criteria:
+      - "config/nats.php created with url, stream, consumer_name, timeout, reconnect keys"
+      - "All values sourced from env() with sensible defaults"
+      - "File follows Laravel config file conventions (return array, docblock header)"
+    failure_modes:
+      - scenario: "Env vars not set in .env, consumer crashes on boot"
+        likelihood: medium
+        impact: medium
+        mitigation: "Provide defaults in config; NatsClientFactory validates required config on make()"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 config
+    test_coverage: null
+    requires_review: false
+    review_depth: null
+    security_sensitive: false
+
+  - id: TASK-002
+    title: "Create Firebase configuration file"
+    description: |
+      Create config/firebase.php that reads FIREBASE_CREDENTIALS (path to service account JSON),
+      FIREBASE_PROJECT_ID, and FIREBASE_FCM_ENABLED from .env.
+      Keys: firebase.credentials, firebase.project_id, firebase.fcm_enabled.
+    wave: 1
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies: []
+    context_files:
+      - .env.example: "Contains FIREBASE env var names"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 25
+    focus_area: config/firebase.php
+    verification:
+      - "config/firebase.php exists and returns an array"
+      - "config('firebase.credentials') reads FIREBASE_CREDENTIALS env var"
+      - "config('firebase.fcm_enabled') returns a boolean cast"
+    acceptance_criteria:
+      - "config/firebase.php created with credentials, project_id, fcm_enabled keys"
+      - "fcm_enabled cast to boolean via env() default"
+      - "File follows Laravel config conventions"
+    failure_modes:
+      - scenario: "Credentials path points to missing file"
+        likelihood: medium
+        impact: high
+        mitigation: "FirebaseMessagingService checks file_exists() before initializing Factory"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 config
+    test_coverage: null
+    requires_review: false
+    review_depth: null
+    security_sensitive: true
+
+  - id: TASK-003
+    title: "Create database migrations for notifications, change_logs, notification_events, and device_tokens"
+    description: |
+      Create 4 migration files:
+      1. create_notifications_table: id, user_id (FK users), type (string), title, body (text),
+         data (json nullable), read_at (timestamp nullable), timestamps.
+      2. create_change_logs_table: id, user_id (FK users nullable), entity_type (string),
+         entity_id (unsignedBigInt), action (string), changes (json), metadata (json nullable), timestamps.
+      3. create_notification_events_table: id, event_id (string unique — NATS msg ID for idempotency),
+         subject (string), payload (json), status (string: pending/processed/failed),
+         error_message (text nullable), processed_at (timestamp nullable), timestamps.
+      4. create_device_tokens_table: id, user_id (FK users), token (string unique), platform (string: ios/android/web),
+         is_active (boolean default true), timestamps.
+      Add indexes on: notifications.user_id+read_at, change_logs.entity_type+entity_id, notification_events.status,
+      device_tokens.user_id+is_active.
+    wave: 1
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies: []
+    context_files:
+      - database/migrations/0001_01_01_000000_create_users_table.php: "Reference for migration conventions and users table FK"
+    estimated_effort: medium
+    estimated_files: 4
+    estimated_lines: 160
+    focus_area: database/migrations/
+    verification:
+      - "php artisan migrate runs without errors"
+      - "All 4 tables created with correct columns and indexes"
+      - "Foreign keys reference users.id with cascadeOnDelete"
+    acceptance_criteria:
+      - "4 migration files created under database/migrations/ with timestamp prefixes"
+      - "notifications table has user_id FK, type, title, body, data, read_at, timestamps"
+      - "change_logs table has user_id FK nullable, entity_type, entity_id, action, changes, metadata, timestamps"
+      - "notification_events table has event_id unique, subject, payload, status, error_message, processed_at, timestamps"
+      - "device_tokens table has user_id FK, token unique, platform, is_active, timestamps"
+      - "Appropriate composite indexes added"
+    failure_modes:
+      - scenario: "Migration order conflicts with existing migrations"
+        likelihood: low
+        impact: medium
+        mitigation: "Use date-prefixed filenames after the last existing migration timestamp"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 migrations
+    test_coverage: null
+    requires_review: false
+    review_depth: null
+    security_sensitive: false
+
+  - id: TASK-004
+    title: "Create DTOs and enums for event payloads"
+    description: |
+      Create readonly DTO classes and enums under app/DTOs/:
+      1. NotificationChannel enum: WEB, MOBILE, BOTH
+      2. EventType enum: NOTIFICATION, EMAIL, CHANGE_LOG (with subject prefix mapping)
+      3. NotificationPayloadDTO: readonly class with user_ids (array), title, body, data (array),
+         channels (NotificationChannel), fromArray() static factory.
+      4. EmailPayloadDTO: readonly class with recipients (array), subject, body, template (nullable),
+         template_data (array), fromArray() static factory.
+      5. ChangeLogPayloadDTO: readonly class with user_id (nullable), entity_type, entity_id,
+         action, changes (array), metadata (array), fromArray() static factory.
+      6. EventPayloadDTO: wrapper with event_id, subject, type (EventType), timestamp,
+         inner payload (Notification|Email|ChangeLog DTO), fromNatsMessage() static factory.
+      All use constructor property promotion and explicit types.
+    wave: 1
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies: []
+    context_files:
+      - app/Models/User.php: "Reference for PHP 8.3 attribute usage in the project"
+      - GEMINI.md: "Coding conventions — constructor promotion, explicit types, PHPDoc"
+    estimated_effort: medium
+    estimated_files: 6
+    estimated_lines: 200
+    focus_area: app/DTOs/
+    verification:
+      - "All DTO classes are readonly with typed properties"
+      - "fromArray() and fromNatsMessage() factories correctly instantiate DTOs"
+      - "Enums use string-backed values"
+    acceptance_criteria:
+      - "NotificationChannel enum with WEB, MOBILE, BOTH cases"
+      - "EventType enum with NOTIFICATION, EMAIL, CHANGE_LOG cases and subjectPrefix() method"
+      - "NotificationPayloadDTO, EmailPayloadDTO, ChangeLogPayloadDTO as readonly classes"
+      - "EventPayloadDTO with fromNatsMessage() that parses JSON payload and routes to correct inner DTO"
+      - "All classes use constructor property promotion"
+      - "PHPDoc annotations on all public methods"
+    failure_modes:
+      - scenario: "NATS payload structure doesn't match DTO fields"
+        likelihood: medium
+        impact: medium
+        mitigation: "fromArray() uses null coalescing for optional fields; EventPayloadDTO validates required fields and throws InvalidArgumentException"
+    tech_stack:
+      - PHP 8.3 enums
+      - PHP 8.3 readonly classes
+    test_coverage: "Unit tests for DTO fromArray() factories"
+
+  - id: TASK-005
+    title: "Create NatsClientFactory service"
+    description: |
+      Create app/Services/EventConsume/NatsClientFactory.php:
+      - Reads config('nats.*') values
+      - make(): creates and returns Basis\Nats\Client with Configuration
+      - ensureStream(Client): gets or creates JetStream stream with subjects ['notification.v1.>', 'email.v1.>', 'change_log.v1.>']
+      - ensureConsumer(Stream): gets or creates durable pull consumer with config('nats.consumer_name')
+      - healthCheck(): bool — pings NATS and returns connectivity status
+      Use constructor injection for config values.
+    wave: 1
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies: []
+    context_files:
+      - vendor/basis-company/nats/src/Client.php: "NATS Client API"
+      - vendor/basis-company/nats/src/Configuration.php: "NATS Configuration class"
+      - vendor/basis-company/nats/src/Api.php: "JetStream API access"
+      - vendor/basis-company/nats/src/Stream/Stream.php: "Stream management"
+      - vendor/basis-company/nats/src/Consumer/Consumer.php: "Consumer management"
+    estimated_effort: medium
+    estimated_files: 1
+    estimated_lines: 100
+    focus_area: app/Services/EventConsume/NatsClientFactory.php
+    verification:
+      - "NatsClientFactory can be instantiated with config values"
+      - "make() returns a Basis\\Nats\\Client instance"
+      - "ensureStream() handles both existing and new stream cases"
+      - "ensureConsumer() handles both existing and new consumer cases"
+    acceptance_criteria:
+      - "NatsClientFactory created with constructor property promotion"
+      - "make() creates Client with Configuration from config('nats.*')"
+      - "ensureStream() creates stream with correct subjects if missing, returns existing if found"
+      - "ensureConsumer() creates durable pull consumer if missing, returns existing if found"
+      - "healthCheck() returns bool without throwing"
+      - "All methods have explicit return types and PHPDoc"
+    failure_modes:
+      - scenario: "NATS server unreachable on make()"
+        likelihood: medium
+        impact: high
+        mitigation: "make() wraps connection in try/catch, throws NatsConnectionException with context"
+    tech_stack:
+      - PHP 8.3
+      - basis-company/nats ^1.2
+    test_coverage: "Unit test with mocked Client"
+
+  # ============================================================
+  # WAVE 2: Core Models & Base Services (depends on Wave 1)
+  # ============================================================
+  - id: TASK-006
+    title: "Create Eloquent models for Notification, ChangeLog, NotificationEvent, and DeviceToken"
+    description: |
+      Create 4 Eloquent models under app/Models/:
+      1. Notification: belongs to User, casts data as array, read_at as datetime.
+         Scopes: forUser($userId), unread(), read(). Method: markAsRead().
+      2. ChangeLog: belongs to User (nullable), casts changes/metadata as array.
+         Scopes: forEntity($type, $id), byAction($action).
+      3. NotificationEvent: casts payload as array, processed_at as datetime.
+         Scopes: pending(), failed(). Methods: markProcessed(), markFailed($error).
+         Use event_id unique constraint for idempotency checks.
+      4. DeviceToken: belongs to User. Scopes: active(), forPlatform($platform).
+      Use PHP 8 #[Fillable] and #[Hidden] attributes per Laravel 13 convention.
+    wave: 2
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-003
+    context_files:
+      - app/Models/User.php: "Reference for Laravel 13 model conventions (#[Fillable], #[Hidden])"
+      - database/migrations/: "Table schemas from TASK-003"
+    estimated_effort: medium
+    estimated_files: 4
+    estimated_lines: 200
+    focus_area: app/Models/
+    verification:
+      - "All models extend Eloquent Model"
+      - "Fillable attributes match migration columns"
+      - "Casts are correctly defined"
+      - "Scopes return correct query builder chains"
+      - "User model has hasMany relationships to Notification and DeviceToken"
+    acceptance_criteria:
+      - "Notification model with User relationship, scopes (forUser, unread, read), markAsRead()"
+      - "ChangeLog model with User relationship, scopes (forEntity, byAction)"
+      - "NotificationEvent model with scopes (pending, failed), markProcessed(), markFailed()"
+      - "DeviceToken model with User relationship, scopes (active, forPlatform)"
+      - "User model updated with hasMany notifications() and deviceTokens() relationships"
+      - "All models use #[Fillable] attribute and proper casts"
+    failure_modes:
+      - scenario: "Model fillable fields drift from migration columns"
+        likelihood: low
+        impact: medium
+        mitigation: "Acceptance criteria explicitly cross-reference migration schemas"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Eloquent
+    test_coverage: "Unit tests for scopes and helper methods"
+
+  - id: TASK-007
+    title: "Create EventRouter service"
+    description: |
+      Create app/Services/EventConsume/EventRouter.php:
+      - Maintains a map of subject prefixes to HandlerInterface implementations.
+      - registerHandler(string $prefix, HandlerInterface $handler): void — adds handler.
+      - route(string $subject, EventPayloadDTO $payload): void — finds matching handler by prefix,
+        calls handler->handle(). If no handler matches, logs warning and skips.
+      - Uses match expression or prefix-based lookup.
+      - Constructor receives handlers via dependency injection (tagged services or explicit array).
+    wave: 2
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-004
+    context_files:
+      - app/DTOs/: "EventPayloadDTO and EventType enum from TASK-004"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 60
+    focus_area: app/Services/EventConsume/EventRouter.php
+    verification:
+      - "EventRouter routes notification.v1.* subjects to NotificationHandler"
+      - "EventRouter routes email.v1.* subjects to EmailHandler"
+      - "EventRouter routes change_log.v1.* subjects to ChangeLogHandler"
+      - "Unknown subjects are logged and skipped without throwing"
+    acceptance_criteria:
+      - "EventRouter accepts handlers via constructor or registerHandler()"
+      - "route() matches subject prefix and delegates to correct handler"
+      - "Unmatched subjects logged via Log::warning() and skipped"
+      - "Explicit return types and PHPDoc on all methods"
+    failure_modes:
+      - scenario: "Handler throws exception, blocks remaining messages in batch"
+        likelihood: medium
+        impact: medium
+        mitigation: "route() wraps handler->handle() in try/catch, logs error, continues processing"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13
+    test_coverage: "Unit test with mock handlers"
+
+  - id: TASK-008
+    title: "Create handler interface and base abstract class"
+    description: |
+      Create under app/Services/EventConsume/:
+      1. HandlerInterface.php: interface with handle(EventPayloadDTO $payload): void
+         and supports(string $subject): bool.
+      2. AbstractHandler.php: abstract class implementing HandlerInterface with
+         a protected subjectPrefix property, default supports() implementation
+         that checks str_starts_with($subject, $this->subjectPrefix),
+         and abstract handle() method. Includes logging via LoggerInterface.
+    wave: 2
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-004
+    context_files:
+      - app/DTOs/: "EventPayloadDTO from TASK-004"
+    estimated_effort: small
+    estimated_files: 2
+    estimated_lines: 50
+    focus_area: app/Services/EventConsume/
+    verification:
+      - "HandlerInterface defines handle() and supports() signatures"
+      - "AbstractHandler implements supports() via subjectPrefix matching"
+      - "Concrete handlers can extend AbstractHandler and override only handle()"
+    acceptance_criteria:
+      - "HandlerInterface with handle(EventPayloadDTO): void and supports(string): bool"
+      - "AbstractHandler with constructor-injected logger, subjectPrefix property, default supports()"
+      - "Explicit return types on all methods"
+    failure_modes: []
+    tech_stack:
+      - PHP 8.3
+    test_coverage: null
+
+  # ============================================================
+  # WAVE 3: Handler Implementations (depends on Wave 2)
+  # ============================================================
+  - id: TASK-009
+    title: "Create FirebaseMessagingService wrapper"
+    description: |
+      Create app/Services/Notifications/FirebaseMessagingService.php:
+      - Constructor reads config('firebase.*'), guards behind fcm_enabled flag.
+      - Lazy-initializes Kreait\Firebase\Messaging via Factory::withServiceAccount().
+      - sendToToken(string $token, string $title, string $body, array $data = []): void
+        — builds CloudMessage with Notification and data payload, sends via messaging->send().
+      - sendToTokens(array $tokens, string $title, string $body, array $data = []): void
+        — uses messaging->sendMulticast() for batch delivery.
+      - Catches MessagingException, logs failures, does not re-throw (graceful degradation).
+      - isEnabled(): bool — returns fcm_enabled config value.
+    wave: 3
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-002
+    context_files:
+      - vendor/kreait/firebase-php/src/Factory.php: "Firebase Factory API"
+      - vendor/kreait/firebase-php/src/Messaging.php: "Messaging send/sendMulticast API"
+      - vendor/kreait/firebase-php/src/Messaging/CloudMessage.php: "Message builder"
+      - vendor/kreait/firebase-php/src/Messaging/Notification.php: "Notification payload"
+      - config/firebase.php: "Firebase config from TASK-002"
+    estimated_effort: medium
+    estimated_files: 1
+    estimated_lines: 90
+    focus_area: app/Services/Notifications/FirebaseMessagingService.php
+    verification:
+      - "Service reads config('firebase.*') correctly"
+      - "sendToToken builds CloudMessage and calls messaging->send()"
+      - "sendToTokens calls messaging->sendMulticast()"
+      - "Disabled state (fcm_enabled=false) short-circuits all sends"
+      - "Exceptions are caught and logged, not re-thrown"
+    acceptance_criteria:
+      - "FirebaseMessagingService with constructor property promotion"
+      - "Lazy Messaging initialization (created on first send, not in constructor)"
+      - "sendToToken() and sendToTokens() methods with explicit return types"
+      - "isEnabled() guard checked at start of each send method"
+      - "MessagingException caught, logged with context (token, title), not re-thrown"
+      - "Validates credentials file exists before Factory initialization"
+    failure_modes:
+      - scenario: "Firebase credentials file missing at runtime"
+        likelihood: medium
+        impact: medium
+        mitigation: "Check file_exists() before Factory init; log error and set internal disabled flag"
+    tech_stack:
+      - PHP 8.3
+      - kreait/firebase-php ^8.2
+    test_coverage: "Unit test with mocked Messaging"
+
+  - id: TASK-010
+    title: "Create Laravel broadcast event for Reverb WebSocket notifications"
+    description: |
+      Create app/Events/NewNotificationEvent.php:
+      - Implements ShouldBroadcast (or ShouldBroadcastNow for immediate delivery).
+      - Constructor accepts: int $userId, string $type, string $title, string $body, array $data.
+      - broadcastOn(): returns new PrivateChannel("App.Models.User.{$this->userId}")
+      - broadcastAs(): returns 'notification.new'
+      - broadcastWith(): returns ['type' => ..., 'title' => ..., 'body' => ..., 'data' => ..., 'timestamp' => now()]
+      This event is dispatched by NotificationHandler to push real-time updates via Reverb.
+    wave: 3
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies: []
+    context_files:
+      - config/broadcasting.php: "Broadcasting config — reverb connection defined"
+      - routes/channels.php: "Existing channel authorization for App.Models.User.{id}"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 50
+    focus_area: app/Events/NewNotificationEvent.php
+    verification:
+      - "Event implements ShouldBroadcastNow"
+      - "broadcastOn() returns correct private channel"
+      - "broadcastAs() returns 'notification.new'"
+      - "broadcastWith() returns structured payload"
+    acceptance_criteria:
+      - "NewNotificationEvent implements ShouldBroadcastNow"
+      - "Uses constructor property promotion for userId, type, title, body, data"
+      - "Broadcasts on PrivateChannel matching existing channel auth pattern"
+      - "broadcastWith() includes type, title, body, data, timestamp"
+    failure_modes:
+      - scenario: "BROADCAST_CONNECTION is still 'null', events silently discarded"
+        likelihood: medium
+        impact: high
+        mitigation: "Service provider boot() logs warning if broadcasting connection is null"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Broadcasting
+      - Laravel Reverb
+    test_coverage: null
+
+  - id: TASK-011
+    title: "Create Mailable classes for email notifications"
+    description: |
+      Create app/Mail/GenericNotificationMail.php:
+      - Extends Mailable, uses Queueable, SerializesModels.
+      - Constructor accepts: string $emailSubject, string $emailBody, ?string $template, array $templateData.
+      - envelope(): returns Envelope with subject.
+      - content(): if template is provided, returns Content with view($template) and $templateData;
+        otherwise returns Content with a generic 'emails.notification' view.
+      - Create resources/views/emails/notification.blade.php: simple HTML email layout
+        rendering $emailBody (escaped) with basic styling.
+    wave: 3
+    agent: gem-implementer
+    priority: medium
+    status: completed
+    dependencies: []
+    context_files:
+      - resources/views/welcome.blade.php: "Reference for Blade template conventions"
+    estimated_effort: small
+    estimated_files: 2
+    estimated_lines: 70
+    focus_area: app/Mail/
+    verification:
+      - "GenericNotificationMail extends Mailable"
+      - "envelope() returns correct subject"
+      - "content() renders generic template when no custom template given"
+      - "Blade template renders emailBody safely (escaped)"
+    acceptance_criteria:
+      - "GenericNotificationMail with constructor property promotion"
+      - "Implements Envelope and Content methods per Laravel 13 Mailable API"
+      - "Generic Blade template at resources/views/emails/notification.blade.php"
+      - "Template renders email body with basic HTML structure"
+    failure_modes:
+      - scenario: "Custom template name doesn't exist as a Blade view"
+        likelihood: low
+        impact: low
+        mitigation: "content() falls back to generic template if view doesn't exist"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Mail
+    test_coverage: null
+
+  - id: TASK-012
+    title: "Create NotificationHandler service"
+    description: |
+      Create app/Services/Notifications/NotificationHandler.php:
+      - Extends AbstractHandler with subjectPrefix = 'notification.v1.'
+      - Constructor injects FirebaseMessagingService and Notification model.
+      - handle(EventPayloadDTO $payload):
+        1. Extract NotificationPayloadDTO from payload.
+        2. For each user_id in payload.user_ids:
+           a. Persist Notification model record.
+           b. If channels is WEB or BOTH: dispatch NewNotificationEvent (Reverb broadcast).
+           c. If channels is MOBILE or BOTH: fetch user's active device tokens,
+              call FirebaseMessagingService->sendToTokens().
+      - Wraps each user's processing in try/catch for isolation.
+    wave: 3
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-006
+      - TASK-008
+      - TASK-009
+      - TASK-010
+    context_files:
+      - app/Services/EventConsume/AbstractHandler.php: "Base handler from TASK-008"
+      - app/Services/Notifications/FirebaseMessagingService.php: "FCM wrapper from TASK-009"
+      - app/Events/NewNotificationEvent.php: "Broadcast event from TASK-010"
+      - app/Models/Notification.php: "Model from TASK-006"
+      - app/Models/DeviceToken.php: "Model from TASK-006"
+      - app/DTOs/NotificationPayloadDTO.php: "DTO from TASK-004"
+    estimated_effort: medium
+    estimated_files: 1
+    estimated_lines: 100
+    focus_area: app/Services/Notifications/NotificationHandler.php
+    verification:
+      - "Handler persists Notification record for each user"
+      - "Dispatches NewNotificationEvent for WEB/BOTH channels"
+      - "Calls FirebaseMessagingService for MOBILE/BOTH channels"
+      - "Errors in one user's processing don't block others"
+    acceptance_criteria:
+      - "Extends AbstractHandler with correct subjectPrefix"
+      - "Persists notification to database for each user"
+      - "Dispatches broadcast event for web channel"
+      - "Sends FCM push for mobile channel via FirebaseMessagingService"
+      - "Per-user try/catch isolation with error logging"
+      - "Constructor property promotion, explicit return types"
+    failure_modes:
+      - scenario: "Large user_ids array causes memory/timeout issues"
+        likelihood: low
+        impact: medium
+        mitigation: "Process users in chunks; log batch progress"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13
+    test_coverage: "Unit test with mocked FirebaseMessagingService and event fake"
+
+  - id: TASK-013
+    title: "Create EmailHandler service"
+    description: |
+      Create app/Services/Emails/EmailHandler.php:
+      - Extends AbstractHandler with subjectPrefix = 'email.v1.'
+      - handle(EventPayloadDTO $payload):
+        1. Extract EmailPayloadDTO from payload.
+        2. For each recipient in payload.recipients:
+           a. Create GenericNotificationMail with subject, body, template, templateData.
+           b. Send via Mail::to($recipient)->queue($mailable) for async delivery.
+      - Wraps each recipient in try/catch for isolation.
+    wave: 3
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-008
+      - TASK-011
+    context_files:
+      - app/Services/EventConsume/AbstractHandler.php: "Base handler from TASK-008"
+      - app/Mail/GenericNotificationMail.php: "Mailable from TASK-011"
+      - app/DTOs/EmailPayloadDTO.php: "DTO from TASK-004"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 60
+    focus_area: app/Services/Emails/EmailHandler.php
+    verification:
+      - "Handler sends queued mail for each recipient"
+      - "Uses GenericNotificationMail with correct subject/body"
+      - "Per-recipient error isolation"
+    acceptance_criteria:
+      - "Extends AbstractHandler with correct subjectPrefix"
+      - "Queues mail via Mail::to()->queue() for each recipient"
+      - "Uses GenericNotificationMail with all DTO fields"
+      - "Per-recipient try/catch with error logging"
+    failure_modes:
+      - scenario: "Mail queue driver not configured, emails sent synchronously blocking consumer"
+        likelihood: low
+        impact: medium
+        mitigation: "Use queue() not send(); document QUEUE_CONNECTION must be set to database or redis"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Mail
+    test_coverage: "Unit test with Mail::fake()"
+
+  - id: TASK-014
+    title: "Create ChangeLogHandler service"
+    description: |
+      Create app/Services/ChangeLogs/ChangeLogHandler.php:
+      - Extends AbstractHandler with subjectPrefix = 'change_log.v1.'
+      - handle(EventPayloadDTO $payload):
+        1. Extract ChangeLogPayloadDTO from payload.
+        2. Create ChangeLog model record with entity_type, entity_id, action, changes,
+           metadata, user_id.
+      - Simple, synchronous database insert.
+    wave: 3
+    agent: gem-implementer
+    priority: medium
+    status: completed
+    dependencies:
+      - TASK-006
+      - TASK-008
+    context_files:
+      - app/Services/EventConsume/AbstractHandler.php: "Base handler from TASK-008"
+      - app/Models/ChangeLog.php: "Model from TASK-006"
+      - app/DTOs/ChangeLogPayloadDTO.php: "DTO from TASK-004"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 40
+    focus_area: app/Services/ChangeLogs/ChangeLogHandler.php
+    verification:
+      - "Handler creates ChangeLog record with all DTO fields"
+      - "Database insert succeeds with correct column mapping"
+    acceptance_criteria:
+      - "Extends AbstractHandler with correct subjectPrefix"
+      - "Creates ChangeLog model record from ChangeLogPayloadDTO fields"
+      - "Constructor property promotion, explicit return types"
+    failure_modes:
+      - scenario: "Database insert fails (connection issue, constraint violation)"
+        likelihood: low
+        impact: medium
+        mitigation: "AbstractHandler try/catch logs the error; NotificationEvent marked as failed"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Eloquent
+    test_coverage: "Unit test verifying ChangeLog record creation"
+
+  # ============================================================
+  # WAVE 4: Consumer & Commands (depends on Wave 3)
+  # ============================================================
+  - id: TASK-015
+    title: "Create NotificationsConsumer service"
+    description: |
+      Create app/Services/EventConsume/NotificationsConsumer.php:
+      - Constructor injects NatsClientFactory and EventRouter.
+      - consume(int $batchSize = 10): void — blocking pull loop:
+        1. Create client via NatsClientFactory->make().
+        2. Ensure stream and consumer via factory methods.
+        3. Get consumer queue via consumer->getQueue().
+        4. Loop: fetchAll($batchSize) from queue.
+        5. For each message:
+           a. Check idempotency: if NotificationEvent with event_id exists and is processed, ack and skip.
+           b. Create NotificationEvent record (status: pending).
+           c. Deserialize payload via EventPayloadDTO::fromNatsMessage().
+           d. Call EventRouter->route().
+           e. On success: mark NotificationEvent processed, ack message.
+           f. On failure: mark NotificationEvent failed, nak message.
+        6. Continue until shutdown signal received.
+      - shutdown(): void — sets running flag to false for graceful stop.
+      - Handles SIGTERM/SIGINT for graceful shutdown.
+    wave: 4
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-005
+      - TASK-007
+      - TASK-012
+      - TASK-013
+      - TASK-014
+    context_files:
+      - app/Services/EventConsume/NatsClientFactory.php: "Factory from TASK-005"
+      - app/Services/EventConsume/EventRouter.php: "Router from TASK-007"
+      - app/Models/NotificationEvent.php: "Model from TASK-006"
+      - vendor/basis-company/nats/src/Consumer/Consumer.php: "NATS consumer API"
+      - vendor/basis-company/nats/src/Queue.php: "NATS queue fetch API"
+    estimated_effort: large
+    estimated_files: 1
+    estimated_lines: 120
+    focus_area: app/Services/EventConsume/NotificationsConsumer.php
+    verification:
+      - "Consumer creates NATS client and ensures stream/consumer"
+      - "Pull loop fetches batches and processes messages"
+      - "Idempotency check prevents duplicate processing"
+      - "Successful messages are ack'd, failed messages are nak'd"
+      - "NotificationEvent records track processing status"
+      - "Graceful shutdown on SIGTERM/SIGINT"
+    acceptance_criteria:
+      - "Blocking pull loop with configurable batch size"
+      - "Idempotency via NotificationEvent.event_id unique check"
+      - "Each message creates NotificationEvent record tracking status"
+      - "Successful: status=processed + ack; Failed: status=failed + nak"
+      - "SIGTERM/SIGINT handling for graceful shutdown"
+      - "Constructor property promotion, explicit return types"
+    failure_modes:
+      - scenario: "NATS connection drops mid-consumption"
+        likelihood: medium
+        impact: high
+        mitigation: "Wrap pull loop in reconnection logic; log disconnect, retry with backoff"
+      - scenario: "Message deserialization fails (malformed JSON)"
+        likelihood: medium
+        impact: medium
+        mitigation: "Catch JsonException, mark NotificationEvent as failed with error, nak message, continue"
+    tech_stack:
+      - PHP 8.3
+      - basis-company/nats ^1.2
+      - Laravel 13
+    test_coverage: "Unit test with mocked NATS client and event router"
+
+  - id: TASK-016
+    title: "Create consume:notifications artisan command"
+    description: |
+      Create app/Console/Commands/ConsumeNotificationsCommand.php:
+      - Signature: consume:notifications {--batch-size=10}
+      - Injects NotificationsConsumer via constructor.
+      - handle(): calls consumer->consume($this->option('batch-size')).
+      - Registers SIGTERM/SIGINT handlers to call consumer->shutdown().
+      - Outputs startup banner with config info (stream name, consumer name, batch size).
+    wave: 4
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-015
+    context_files:
+      - app/Services/EventConsume/NotificationsConsumer.php: "Consumer service from TASK-015"
+      - routes/console.php: "Existing console routes file"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 50
+    focus_area: app/Console/Commands/ConsumeNotificationsCommand.php
+    verification:
+      - "Command registers as 'consume:notifications'"
+      - "Passes --batch-size option to consumer"
+      - "Registers signal handlers for graceful shutdown"
+      - "Outputs startup info"
+    acceptance_criteria:
+      - "Artisan command with signature 'consume:notifications'"
+      - "Accepts --batch-size option (default 10)"
+      - "Calls NotificationsConsumer->consume() with batch size"
+      - "SIGTERM/SIGINT call consumer->shutdown()"
+      - "Startup banner with stream, consumer, batch size info"
+    failure_modes:
+      - scenario: "Consumer throws on startup (NATS unreachable)"
+        likelihood: medium
+        impact: medium
+        mitigation: "handle() wraps consume() in try/catch, outputs error, returns Command::FAILURE"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Artisan
+    test_coverage: null
+
+  - id: TASK-017
+    title: "Register services in AppServiceProvider"
+    description: |
+      Update app/Providers/AppServiceProvider.php:
+      - register():
+        1. Bind NatsClientFactory as singleton.
+        2. Bind FirebaseMessagingService as singleton.
+        3. Bind EventRouter as singleton, with tagged handlers injected.
+        4. Bind NotificationsConsumer as singleton.
+        5. Bind NotificationHandler, EmailHandler, ChangeLogHandler.
+      - boot():
+        1. Log warning if BROADCAST_CONNECTION is 'null' and app is not in testing environment.
+    wave: 4
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-005
+      - TASK-007
+      - TASK-009
+      - TASK-012
+      - TASK-013
+      - TASK-014
+      - TASK-015
+    context_files:
+      - app/Providers/AppServiceProvider.php: "Current empty service provider"
+      - app/Services/EventConsume/NatsClientFactory.php: "TASK-005"
+      - app/Services/EventConsume/EventRouter.php: "TASK-007"
+      - app/Services/Notifications/FirebaseMessagingService.php: "TASK-009"
+      - app/Services/Notifications/NotificationHandler.php: "TASK-012"
+      - app/Services/Emails/EmailHandler.php: "TASK-013"
+      - app/Services/ChangeLogs/ChangeLogHandler.php: "TASK-014"
+      - app/Services/EventConsume/NotificationsConsumer.php: "TASK-015"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 50
+    focus_area: app/Providers/AppServiceProvider.php
+    verification:
+      - "All services resolvable from container"
+      - "Singletons return same instance on multiple resolves"
+      - "EventRouter receives all 3 handlers"
+      - "Boot warning logged when BROADCAST_CONNECTION is null"
+    acceptance_criteria:
+      - "NatsClientFactory, FirebaseMessagingService, EventRouter, NotificationsConsumer bound as singletons"
+      - "EventRouter receives NotificationHandler, EmailHandler, ChangeLogHandler"
+      - "boot() logs warning if broadcasting is null outside testing"
+      - "No other changes to AppServiceProvider beyond register() and boot()"
+    failure_modes: []
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Service Container
+    test_coverage: null
+
+  # ============================================================
+  # WAVE 5: API Layer (depends on Wave 2 models)
+  # ============================================================
+  - id: TASK-018
+    title: "Create API routes and register in bootstrap"
+    description: |
+      1. Create routes/api.php with route groups:
+         - GET /notifications — NotificationController@index
+         - GET /notifications/{notification} — NotificationController@show
+         - PATCH /notifications/{notification}/read — NotificationController@markAsRead
+         - POST /notifications/read-all — NotificationController@markAllAsRead
+         - GET /change-logs — ChangeLogController@index
+         - GET /change-logs/{changeLog} — ChangeLogController@show
+         - POST /emails/send — EmailController@send
+         - POST /device-tokens — DeviceTokenController@store
+         - DELETE /device-tokens/{deviceToken} — DeviceTokenController@destroy
+      2. Update bootstrap/app.php to register api routes:
+         Add api: __DIR__.'/../routes/api.php' to withRouting().
+      All routes prefixed with /api automatically by Laravel.
+      No auth middleware for now (documented as TODO).
+    wave: 5
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-006
+    context_files:
+      - bootstrap/app.php: "Needs api route registration"
+      - routes/web.php: "Reference for route file conventions"
+    estimated_effort: small
+    estimated_files: 2
+    estimated_lines: 40
+    focus_area: routes/api.php
+    verification:
+      - "routes/api.php exists with all defined routes"
+      - "bootstrap/app.php registers api routes"
+      - "php artisan route:list shows all API routes"
+    acceptance_criteria:
+      - "routes/api.php created with all 9 routes"
+      - "bootstrap/app.php updated with api route registration"
+      - "Routes use proper HTTP verbs (GET, POST, PATCH, DELETE)"
+      - "TODO comments for auth middleware"
+    failure_modes:
+      - scenario: "Route model binding fails for notification/changeLog"
+        likelihood: low
+        impact: low
+        mitigation: "Use explicit route model binding or findOrFail in controllers"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Routing
+    test_coverage: null
+
+  - id: TASK-019
+    title: "Create NotificationController"
+    description: |
+      Create app/Http/Controllers/Api/NotificationController.php:
+      - index(Request $request): JsonResponse — list notifications for a user.
+        Accepts query params: user_id (required), status (read/unread/all), per_page.
+        Returns paginated NotificationResource collection.
+      - show(Notification $notification): JsonResponse — single notification detail.
+        Returns NotificationResource.
+      - markAsRead(Notification $notification): JsonResponse — marks one notification as read.
+        Sets read_at = now(), returns updated resource.
+      - markAllAsRead(Request $request): JsonResponse — marks all unread for user as read.
+        Accepts user_id, bulk updates, returns count.
+      Uses NotificationResource for response formatting.
+    wave: 5
+    agent: gem-implementer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-006
+      - TASK-022
+    context_files:
+      - app/Http/Controllers/Controller.php: "Base controller"
+      - app/Models/Notification.php: "Notification model from TASK-006"
+    estimated_effort: medium
+    estimated_files: 1
+    estimated_lines: 80
+    focus_area: app/Http/Controllers/Api/NotificationController.php
+    verification:
+      - "index returns paginated notifications filtered by user_id"
+      - "show returns single notification"
+      - "markAsRead sets read_at timestamp"
+      - "markAllAsRead bulk-updates unread notifications"
+    acceptance_criteria:
+      - "4 methods: index, show, markAsRead, markAllAsRead"
+      - "index supports user_id, status, per_page query params"
+      - "Responses use NotificationResource"
+      - "markAsRead/markAllAsRead return updated state"
+      - "Explicit return types, constructor property promotion"
+    failure_modes:
+      - scenario: "Missing user_id param on index returns all notifications"
+        likelihood: medium
+        impact: medium
+        mitigation: "Validate user_id as required in index(); return 422 if missing"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13
+    test_coverage: "Feature test for each endpoint"
+
+  - id: TASK-020
+    title: "Create ChangeLogController"
+    description: |
+      Create app/Http/Controllers/Api/ChangeLogController.php:
+      - index(Request $request): JsonResponse — list change logs.
+        Accepts query params: entity_type, entity_id, user_id, per_page.
+        Returns paginated ChangeLogResource collection.
+      - show(ChangeLog $changeLog): JsonResponse — single change log detail.
+        Returns ChangeLogResource.
+    wave: 5
+    agent: gem-implementer
+    priority: medium
+    status: completed
+    dependencies:
+      - TASK-006
+      - TASK-022
+    context_files:
+      - app/Http/Controllers/Controller.php: "Base controller"
+      - app/Models/ChangeLog.php: "ChangeLog model from TASK-006"
+    estimated_effort: small
+    estimated_files: 1
+    estimated_lines: 50
+    focus_area: app/Http/Controllers/Api/ChangeLogController.php
+    verification:
+      - "index returns paginated change logs with filters"
+      - "show returns single change log"
+    acceptance_criteria:
+      - "2 methods: index, show"
+      - "index supports entity_type, entity_id, user_id, per_page filters"
+      - "Responses use ChangeLogResource"
+      - "Explicit return types"
+    failure_modes: []
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13
+    test_coverage: "Feature test for each endpoint"
+
+  - id: TASK-021
+    title: "Create EmailController and DeviceTokenController"
+    description: |
+      Create 2 controllers under app/Http/Controllers/Api/:
+      1. EmailController.php:
+         - send(Request $request): JsonResponse — publishes an email event to NATS.
+           Validates: recipients (array of emails), subject, body, template (optional), template_data (optional).
+           Builds EmailPayloadDTO, serializes to JSON, publishes to NATS 'email.v1.send' subject
+           via NatsClientFactory->make()->publish().
+           Returns 202 Accepted.
+      2. DeviceTokenController.php:
+         - store(Request $request): JsonResponse — registers a device token.
+           Validates: user_id, token, platform (ios/android/web).
+           Upserts DeviceToken (unique on token).
+           Returns 201 Created.
+         - destroy(DeviceToken $deviceToken): JsonResponse — deactivates a device token.
+           Sets is_active = false. Returns 200.
+    wave: 5
+    agent: gem-implementer
+    priority: medium
+    status: completed
+    dependencies:
+      - TASK-005
+      - TASK-006
+      - TASK-022
+    context_files:
+      - app/Services/EventConsume/NatsClientFactory.php: "For publishing email events"
+      - app/Models/DeviceToken.php: "DeviceToken model from TASK-006"
+      - app/DTOs/EmailPayloadDTO.php: "DTO from TASK-004"
+    estimated_effort: medium
+    estimated_files: 2
+    estimated_lines: 100
+    focus_area: app/Http/Controllers/Api/
+    verification:
+      - "EmailController.send validates input and publishes to NATS"
+      - "DeviceTokenController.store upserts token"
+      - "DeviceTokenController.destroy deactivates token"
+    acceptance_criteria:
+      - "EmailController with send() method publishing to NATS email.v1.send"
+      - "Input validation with inline $request->validate() for now (no Form Request — can be added later)"
+      - "Returns 202 Accepted for email send"
+      - "DeviceTokenController with store() and destroy()"
+      - "store() upserts on token column"
+      - "destroy() soft-deactivates (is_active=false), not hard delete"
+    failure_modes:
+      - scenario: "NATS unreachable when publishing email event"
+        likelihood: medium
+        impact: medium
+        mitigation: "Catch NatsException, return 503 Service Unavailable with error message"
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13
+      - basis-company/nats ^1.2
+    test_coverage: "Feature test for each endpoint"
+
+  - id: TASK-022
+    title: "Create API Resource transformers"
+    description: |
+      Create under app/Http/Resources/:
+      1. NotificationResource.php: transforms Notification model to JSON API response.
+         Fields: id, user_id, type, title, body, data, is_read (boolean), read_at, created_at.
+      2. ChangeLogResource.php: transforms ChangeLog model.
+         Fields: id, user_id, entity_type, entity_id, action, changes, metadata, created_at.
+      3. DeviceTokenResource.php: transforms DeviceToken model.
+         Fields: id, user_id, platform, is_active, created_at.
+    wave: 5
+    agent: gem-implementer
+    priority: medium
+    status: completed
+    dependencies:
+      - TASK-006
+    context_files:
+      - app/Models/Notification.php: "Notification model from TASK-006"
+      - app/Models/ChangeLog.php: "ChangeLog model from TASK-006"
+      - app/Models/DeviceToken.php: "DeviceToken model from TASK-006"
+    estimated_effort: small
+    estimated_files: 3
+    estimated_lines: 60
+    focus_area: app/Http/Resources/
+    verification:
+      - "Each resource transforms model to expected JSON structure"
+      - "NotificationResource includes computed is_read boolean field"
+    acceptance_criteria:
+      - "3 Resource classes extending JsonResource"
+      - "NotificationResource adds is_read computed from read_at !== null"
+      - "All resources return explicit field arrays (no toArray pass-through)"
+      - "Timestamps formatted as ISO 8601"
+    failure_modes: []
+    tech_stack:
+      - PHP 8.3
+      - Laravel 13 Resources
+    test_coverage: null
+
+  # ============================================================
+  # WAVE 6: Integration & Review (depends on all previous)
+  # ============================================================
+  - id: TASK-023
+    title: "Code review of all notification microservice implementations"
+    description: |
+      Full code review across all 22 implementation tasks covering:
+      - PHP 8.3 conventions: constructor promotion, typed properties, enums, match expressions.
+      - Laravel 13 conventions: #[Fillable] attributes, Mailable API, Broadcasting API.
+      - Error handling: all handlers have try/catch isolation, consumer has reconnection logic.
+      - Security: no credential leaks, Firebase creds not in code, NATS auth considerations.
+      - Idempotency: NotificationEvent.event_id unique constraint enforced.
+      - Code consistency: naming, return types, PHPDoc annotations across all files.
+      - Service provider bindings: all services resolvable, singletons correct.
+      - API responses: consistent JSON structure, proper HTTP status codes.
+      - Database: migrations match model fillable/casts, indexes present.
+    wave: 6
+    agent: gem-reviewer
+    priority: high
+    status: completed
+    dependencies:
+      - TASK-001
+      - TASK-002
+      - TASK-003
+      - TASK-004
+      - TASK-005
+      - TASK-006
+      - TASK-007
+      - TASK-008
+      - TASK-009
+      - TASK-010
+      - TASK-011
+      - TASK-012
+      - TASK-013
+      - TASK-014
+      - TASK-015
+      - TASK-016
+      - TASK-017
+      - TASK-018
+      - TASK-019
+      - TASK-020
+      - TASK-021
+      - TASK-022
+    context_files:
+      - app/: "All implementation files"
+      - config/nats.php: "NATS config"
+      - config/firebase.php: "Firebase config"
+      - routes/api.php: "API routes"
+      - database/migrations/: "All new migrations"
+      - GEMINI.md: "Coding conventions reference"
+    estimated_effort: large
+    estimated_files: 0
+    estimated_lines: 0
+    focus_area: null
+    verification:
+      - "All PHP files pass php -l syntax check"
+      - "pint --dirty reports no style violations"
+      - "No hardcoded credentials or secrets in source files"
+    acceptance_criteria:
+      - "All files follow PHP 8.3 conventions (constructor promotion, typed properties, explicit return types)"
+      - "All models use #[Fillable] attributes per Laravel 13 convention"
+      - "Error handling present in all handler and consumer code"
+      - "No security issues (credential leaks, injection vectors)"
+      - "Consistent naming and code structure across all services"
+      - "All service provider bindings verified"
+      - "All API responses follow consistent JSON format"
+    failure_modes:
+      - scenario: "Review finds significant architectural issues requiring rework"
+        likelihood: low
+        impact: high
+        mitigation: "Create specific follow-up tasks for each finding rather than blocking on full rework"
+    requires_review: true
+    review_depth: full
+    security_sensitive: true
+
+  - id: TASK-024
+    title: "Validate end-to-end event flow documentation"
+    description: |
+      Create a walkthrough document validating the complete event flow:
+      1. External service publishes notification.v1.single to NATS
+      2. consume:notifications command receives message
+      3. EventRouter dispatches to NotificationHandler
+      4. NotificationHandler persists to DB, broadcasts via Reverb, pushes via FCM
+      5. API endpoints return the persisted notification
+      Document includes: startup commands (reverb:start, consume:notifications),
+      required .env variables, NATS stream/consumer setup, and verification steps.
+    wave: 6
+    agent: gem-documentation-writer
+    priority: medium
+    status: completed
+    dependencies:
+      - TASK-023
+    context_files:
+      - app/Services/: "All service implementations"
+      - app/Console/Commands/ConsumeNotificationsCommand.php: "Consumer command"
+      - routes/api.php: "API routes"
+      - config/nats.php: "NATS config"
+      - config/firebase.php: "Firebase config"
+    estimated_effort: medium
+    estimated_files: 1
+    estimated_lines: 150
+    focus_area: docs/
+    verification:
+      - "Document covers complete event flow from NATS to API"
+      - "All required env variables documented"
+      - "Startup commands listed"
+    acceptance_criteria:
+      - "End-to-end flow documented with sequence diagram"
+      - "All .env variables listed with descriptions"
+      - "Startup commands documented (reverb:start, consume:notifications)"
+      - "NATS stream/consumer setup documented"
+      - "API endpoint reference with request/response examples"
+    failure_modes: []
+    task_type: walkthrough
+    audience: developers
+    coverage_matrix:
+      - "Event flow: NATS → Consumer → Router → Handlers"
+      - "Startup and configuration guide"
+      - "API endpoint reference"
+      - "Troubleshooting common issues"

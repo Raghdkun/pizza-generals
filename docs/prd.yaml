@@ -1,0 +1,50 @@
+prd_id: pizza-generals
+version: "0.1.0"
+status: draft
+
+features:
+  - name: Notification Microservice
+    overview: |
+      Event-driven notification system consuming NATS JetStream messages to dispatch
+      web notifications (Reverb WebSockets), mobile push (Firebase FCM), emails (Laravel Mailable),
+      and change logs (database audit trail). Includes RESTful API for client interaction.
+    status: planned
+
+state_machines:
+  - name: NotificationEvent Processing
+    states: [pending, processed, failed]
+    transitions:
+      - from: pending
+        to: processed
+        trigger: "Handler completes successfully, message ack'd"
+      - from: pending
+        to: failed
+        trigger: "Handler throws exception, message nak'd"
+
+errors:
+  - code: ERR_NATS_001
+    message: "NATS connection failed — server unreachable or misconfigured"
+  - code: ERR_FCM_001
+    message: "Firebase credentials missing or invalid"
+  - code: ERR_FCM_002
+    message: "FCM send failed for one or more device tokens"
+  - code: ERR_CONSUMER_001
+    message: "Message deserialization failed — malformed payload"
+  - code: ERR_API_001
+    message: "Required query parameter user_id missing"
+
+decisions:
+  - decision: "NATS JetStream pull-based consumption over push-based"
+    rationale: "Pull consumers give explicit flow control, batch fetching, and graceful shutdown — critical for a long-running artisan command."
+  - decision: "In-process microservice (app/Services/) instead of separate deployable"
+    rationale: "Fresh Laravel scaffold with no existing business logic; co-location avoids deployment complexity while service boundaries remain clean via interfaces."
+  - decision: "Idempotency via NotificationEvent.event_id unique constraint"
+    rationale: "NATS at-least-once delivery can redeliver messages; unique event_id prevents duplicate processing."
+  - decision: "API endpoints unguarded (no auth middleware) initially"
+    rationale: "Sanctum not installed; auth to be layered in a follow-up plan. Endpoints documented as TODO for auth."
+  - decision: "ShouldBroadcastNow over ShouldBroadcast for Reverb events"
+    rationale: "Notifications already processed asynchronously via NATS consumer; no need for additional queue hop."
+  - decision: "Frontend Echo integration deferred to separate plan"
+    rationale: "Backend notification system is independently testable; frontend JS setup (laravel-echo, pusher-js) is a separate concern."
+
+changes: []
